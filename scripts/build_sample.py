@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成可直接载入的复盘样例（samples/incident.json 等）。
+"""生成可直接载入的复盘样例（samples/incident.json 与配对样例等）。
 
 所有时间差均由显式的“真实时刻 + 固定主机偏差 + 非负单程时延”构造，
 因此样例的预期结论可以手算复核：
@@ -24,6 +24,10 @@
   supplement_bad：声称 gateway-01/downstream-02 偏差差在 [500,600]，
      与原多跳约束 [60,180] 形成负环，校验应拦截并列出冲突探测。
   supplement_invalid：单条探测自身 L > U（空区间）。
+
+配对样例（pairing*.json）使用同一对主机与同两条两跳探测，
+配对日志的相对时刻按“共享偏差区间 + 耗时范围”精心构造，
+预期结果见 DELIVERY.md「配对样例手算复核」。
 
 运行：python3 scripts/build_sample.py
 """
@@ -71,6 +75,134 @@ def event(eid, host, true_t, etype, message, level="info"):
         "message": message,
         "level": level,
     }
+
+
+def build_pairing_logs():
+    """构造配对样例的 6 条网关转发 + 6 条下游接收日志。
+
+    坐标为相对 ``PAIR_BASE`` 的本地毫秒偏移；关键是两侧时刻差矩阵
+    ``Δ = t_recv - t_send``（见 DELIVERY.md 手算表）：
+
+      锚点对 A1: F1(x=100) -> R1(y=300)  Δ=200
+      锚点对 A2: F2(x=360) -> R2(y=590)  Δ=230   （两对在时间上错开 >200ms，
+                                                 互相不产生候选边，故恒为强制边）
+      歧义块:    F3(x=1000)/F4(x=1140) 与 R3(y=1240)/R4(y=1400)
+                 Δ 矩阵 = [[240, 400],
+                           [100, 260]]
+                 宽证据带 Δ∈[60,430]（S=[60,180], R=[0,250] 相交口径）下
+                 四条边全在 -> K2,2 歧义块，两条直连边都不是强制边；
+                 紧证据带 Δ∈[118,390]（S=[118,140]）下两条交叉边
+                 Δ=100/400 被剔除，只剩 F3-R3(240)、F4-R4(260) 两条强制边。
+      噪声日志 F5/F6、R5/R6 放在 ±4000ms 外，与任何核心日志都不构成候选边。
+    """
+    pair_base = 1_730_000_080_000
+    fx = [
+        ("log-gw-pay-fwd-01", 100, "网关把 POST /api/pay 转发给 payment-svc（第 1 次转发）"),
+        ("log-gw-pay-fwd-02", 360, "网关把 POST /api/pay 转发给 payment-svc（另一请求转发）"),
+        ("log-gw-pay-fwd-03", 1000, "网关把 POST /api/pay 转发给 payment-svc（重试窗口内转发）"),
+        ("log-gw-pay-fwd-04", 1140, "网关把 POST /api/pay 转发给 payment-svc（重试窗口内转发）"),
+        ("log-gw-pay-fwd-05", -4000, "网关把 POST /api/pay 转发给 payment-svc（窗口外的早期请求）"),
+        ("log-gw-pay-fwd-06", 4000, "网关把 POST /api/pay 转发给 payment-svc（窗口外的晚期请求）"),
+    ]
+    ry = [
+        ("log-ds-pay-recv-01", 300, "payment-svc 收到 POST /api/pay 并进入处理队列"),
+        ("log-ds-pay-recv-02", 590, "payment-svc 收到 POST /api/pay 并进入处理队列"),
+        ("log-ds-pay-recv-03", 1240, "payment-svc 收到 POST /api/pay（重试窗口内接收）"),
+        ("log-ds-pay-recv-04", 1400, "payment-svc 收到 POST /api/pay（重试窗口内接收）"),
+        ("log-ds-pay-recv-05", -4000, "payment-svc 收到 POST /api/pay（窗口外的早期请求）"),
+        ("log-ds-pay-recv-06", 4000, "payment-svc 收到 POST /api/pay（窗口外的晚期请求）"),
+    ]
+    forwards = [
+        {
+            "id": lid,
+            "host": "gateway-01",
+            "ts_ms": pair_base + rel,
+            "interface": "POST /api/pay",
+            "direction": "forward",
+            "type": "gateway_forward",
+            "message": msg,
+            "level": "info",
+        }
+        for lid, rel, msg in fx
+    ]
+    receives = [
+        {
+            "id": lid,
+            "host": "downstream-02",
+            "ts_ms": pair_base + rel,
+            "interface": "POST /api/pay",
+            "direction": "receive",
+            "type": "downstream_receive",
+            "message": msg,
+            "level": "info",
+        }
+        for lid, rel, msg in ry
+    ]
+    return forwards, receives
+
+
+def build_pairing_samples(out: Path, p1: dict, p2: dict, conflict_probe: dict) -> None:
+    forwards, receives = build_pairing_logs()
+    all_log_ids = [l["id"] for l in forwards]
+    all_recv_ids = [l["id"] for l in receives]
+    defaults = {
+        "forward_ids": all_log_ids,
+        "receive_ids": all_recv_ids,
+        "latency_low": 0,
+        "latency_high": 250,
+    }
+
+    pairing = {
+        "name": "配对样例：同一接口的网关转发 vs 下游接收（请求标识缺失）",
+        "description": (
+            "网关 gateway-01 的 6 条 POST /api/pay 转发日志与下游 downstream-02 的 "
+            "6 条接收日志均无请求标识可串联；生效探测为经 mesh-relay-03 的两跳记录"
+            "（偏差差 δ=o_down−o_gw∈[60,180] ms），填写单程耗时 [0,250] ms。"
+            "预期：最多配 4 对，仅 2 对锚点（fwd-01↔recv-01、fwd-02↔recv-02）"
+            "在所有最大配法中出现→已确认；fwd-03/04 与 recv-03/04 构成 K2,2 歧义块"
+            "→待查；窗口外 4 条噪声日志无候选→待查。"
+            "提交并校验 supplement_ok（直连紧区间 [118,140]）后重算："
+            "歧义块的两条交叉边被剔除，4 对全部已确认；撤下该生效批次后回到 2 对确认。"
+        ),
+        "time_unit": "millisecond",
+        "clock_offset_model": "local_ms = true_ms + offset；配对共用探测给出的同一偏差区间",
+        "interface": "POST /api/pay",
+        "logs": forwards + receives,
+        "probes": [p1, p2],
+        "pairing_defaults": defaults,
+    }
+    (out / "pairing.json").write_text(
+        json.dumps(pairing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    conflict = {
+        "name": "配对样例（矛盾证据）：生效探测互相矛盾，配对应清空",
+        "description": (
+            "与 pairing.json 相同的 12 条日志与选择，但生效探测在两跳记录之外"
+            "还包含一条声称 δ∈[500,600] 的直连记录，构成负环；"
+            "配对求解应返回 conflict、清空配对并列出冲突探测。"
+        ),
+        "interface": "POST /api/pay",
+        "logs": forwards + receives,
+        "probes": [p1, p2, conflict_probe],
+        "pairing_defaults": defaults,
+    }
+    (out / "pairing_conflict.json").write_text(
+        json.dumps(conflict, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    noprobe = {
+        "name": "配对样例（缺证）：两侧主机间无探测连通，配对应清空",
+        "description": (
+            "与 pairing.json 相同的 12 条日志与选择，但工作区没有任何探测记录；"
+            "无法限定 gateway-01 与 downstream-02 的时钟偏差，"
+            "配对求解应返回 missing_evidence、清空配对并说明需补交对时探测。"
+        ),
+        "interface": "POST /api/pay",
+        "logs": forwards + receives,
+        "probes": [],
+        "pairing_defaults": defaults,
+    }
+    (out / "pairing_noprobe.json").write_text(
+        json.dumps(noprobe, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def main() -> None:
@@ -171,6 +303,9 @@ def main() -> None:
     }
     (out / "supplement_invalid.json").write_text(
         json.dumps(supplement_invalid, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # 配对样例三件套（复用上面构造的 P1/P2 与矛盾探测 bad）。
+    build_pairing_samples(out, p1, p2, bad)
 
     print("generated:")
     for p in sorted(out.glob("*.json")):

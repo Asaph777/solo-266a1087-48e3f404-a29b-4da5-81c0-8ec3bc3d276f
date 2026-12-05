@@ -1,0 +1,171 @@
+{
+  "name": "配对样例：同一接口的网关转发 vs 下游接收（请求标识缺失）",
+  "description": "网关 gateway-01 的 6 条 POST /api/pay 转发日志与下游 downstream-02 的 6 条接收日志均无请求标识可串联；生效探测为经 mesh-relay-03 的两跳记录（偏差差 δ=o_down−o_gw∈[60,180] ms），填写单程耗时 [0,250] ms。预期：最多配 4 对，仅 2 对锚点（fwd-01↔recv-01、fwd-02↔recv-02）在所有最大配法中出现→已确认；fwd-03/04 与 recv-03/04 构成 K2,2 歧义块→待查；窗口外 4 条噪声日志无候选→待查。提交并校验 supplement_ok（直连紧区间 [118,140]）后重算：歧义块的两条交叉边被剔除，4 对全部已确认；撤下该生效批次后回到 2 对确认。",
+  "time_unit": "millisecond",
+  "clock_offset_model": "local_ms = true_ms + offset；配对共用探测给出的同一偏差区间",
+  "interface": "POST /api/pay",
+  "logs": [
+    {
+      "id": "log-gw-pay-fwd-01",
+      "host": "gateway-01",
+      "ts_ms": 1730000080100,
+      "interface": "POST /api/pay",
+      "direction": "forward",
+      "type": "gateway_forward",
+      "message": "网关把 POST /api/pay 转发给 payment-svc（第 1 次转发）",
+      "level": "info"
+    },
+    {
+      "id": "log-gw-pay-fwd-02",
+      "host": "gateway-01",
+      "ts_ms": 1730000080360,
+      "interface": "POST /api/pay",
+      "direction": "forward",
+      "type": "gateway_forward",
+      "message": "网关把 POST /api/pay 转发给 payment-svc（另一请求转发）",
+      "level": "info"
+    },
+    {
+      "id": "log-gw-pay-fwd-03",
+      "host": "gateway-01",
+      "ts_ms": 1730000081000,
+      "interface": "POST /api/pay",
+      "direction": "forward",
+      "type": "gateway_forward",
+      "message": "网关把 POST /api/pay 转发给 payment-svc（重试窗口内转发）",
+      "level": "info"
+    },
+    {
+      "id": "log-gw-pay-fwd-04",
+      "host": "gateway-01",
+      "ts_ms": 1730000081140,
+      "interface": "POST /api/pay",
+      "direction": "forward",
+      "type": "gateway_forward",
+      "message": "网关把 POST /api/pay 转发给 payment-svc（重试窗口内转发）",
+      "level": "info"
+    },
+    {
+      "id": "log-gw-pay-fwd-05",
+      "host": "gateway-01",
+      "ts_ms": 1730000076000,
+      "interface": "POST /api/pay",
+      "direction": "forward",
+      "type": "gateway_forward",
+      "message": "网关把 POST /api/pay 转发给 payment-svc（窗口外的早期请求）",
+      "level": "info"
+    },
+    {
+      "id": "log-gw-pay-fwd-06",
+      "host": "gateway-01",
+      "ts_ms": 1730000084000,
+      "interface": "POST /api/pay",
+      "direction": "forward",
+      "type": "gateway_forward",
+      "message": "网关把 POST /api/pay 转发给 payment-svc（窗口外的晚期请求）",
+      "level": "info"
+    },
+    {
+      "id": "log-ds-pay-recv-01",
+      "host": "downstream-02",
+      "ts_ms": 1730000080300,
+      "interface": "POST /api/pay",
+      "direction": "receive",
+      "type": "downstream_receive",
+      "message": "payment-svc 收到 POST /api/pay 并进入处理队列",
+      "level": "info"
+    },
+    {
+      "id": "log-ds-pay-recv-02",
+      "host": "downstream-02",
+      "ts_ms": 1730000080590,
+      "interface": "POST /api/pay",
+      "direction": "receive",
+      "type": "downstream_receive",
+      "message": "payment-svc 收到 POST /api/pay 并进入处理队列",
+      "level": "info"
+    },
+    {
+      "id": "log-ds-pay-recv-03",
+      "host": "downstream-02",
+      "ts_ms": 1730000081240,
+      "interface": "POST /api/pay",
+      "direction": "receive",
+      "type": "downstream_receive",
+      "message": "payment-svc 收到 POST /api/pay（重试窗口内接收）",
+      "level": "info"
+    },
+    {
+      "id": "log-ds-pay-recv-04",
+      "host": "downstream-02",
+      "ts_ms": 1730000081400,
+      "interface": "POST /api/pay",
+      "direction": "receive",
+      "type": "downstream_receive",
+      "message": "payment-svc 收到 POST /api/pay（重试窗口内接收）",
+      "level": "info"
+    },
+    {
+      "id": "log-ds-pay-recv-05",
+      "host": "downstream-02",
+      "ts_ms": 1730000076000,
+      "interface": "POST /api/pay",
+      "direction": "receive",
+      "type": "downstream_receive",
+      "message": "payment-svc 收到 POST /api/pay（窗口外的早期请求）",
+      "level": "info"
+    },
+    {
+      "id": "log-ds-pay-recv-06",
+      "host": "downstream-02",
+      "ts_ms": 1730000084000,
+      "interface": "POST /api/pay",
+      "direction": "receive",
+      "type": "downstream_receive",
+      "message": "payment-svc 收到 POST /api/pay（窗口外的晚期请求）",
+      "level": "info"
+    }
+  ],
+  "probes": [
+    {
+      "id": "probe-gw-relay-01",
+      "src_host": "gateway-01",
+      "dst_host": "mesh-relay-03",
+      "t_req_send_src": 1730000010120,
+      "t_req_recv_dst": 1730000009990,
+      "t_resp_send_dst": 1730000009995,
+      "t_resp_recv_src": 1730000010200,
+      "note": "网关到网格中继的往返探测（第一跳）"
+    },
+    {
+      "id": "probe-relay-ds-01",
+      "src_host": "mesh-relay-03",
+      "dst_host": "downstream-02",
+      "t_req_send_src": 1730000019960,
+      "t_req_recv_dst": 1730000020270,
+      "t_resp_send_dst": 1730000020278,
+      "t_resp_recv_src": 1730000020013,
+      "note": "网格中继到下游支付服务的往返探测（第二跳）"
+    }
+  ],
+  "pairing_defaults": {
+    "forward_ids": [
+      "log-gw-pay-fwd-01",
+      "log-gw-pay-fwd-02",
+      "log-gw-pay-fwd-03",
+      "log-gw-pay-fwd-04",
+      "log-gw-pay-fwd-05",
+      "log-gw-pay-fwd-06"
+    ],
+    "receive_ids": [
+      "log-ds-pay-recv-01",
+      "log-ds-pay-recv-02",
+      "log-ds-pay-recv-03",
+      "log-ds-pay-recv-04",
+      "log-ds-pay-recv-05",
+      "log-ds-pay-recv-06"
+    ],
+    "latency_low": 0,
+    "latency_high": 250
+  }
+}

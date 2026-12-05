@@ -104,6 +104,113 @@ check "矛盾拦截后保留原结论下界" "-1050" "$(echo "$CHK_PRESERVE" | j
 check "矛盾拦截后保留原结论上界" "-930" "$(echo "$CHK_PRESERVE" | jq -r '.result.true_diff_range[1]')"
 rm -f "$JAR2"
 
+echo "== 9. ⑤ 同接口日志配对：样例歧义 -> 补交收紧 -> 撤下重算 -> 重新生效 =="
+grep -q 'id="pairingCard"' /tmp/e2e_index.html && check "首页含配对区块" "yes" "yes" || check "首页含配对区块" "yes" "no"
+curl -sS "$BASE_URL/static/app.js" | grep -q "/api/pairing/solve" && check "app.js 含配对接口" "yes" "yes" || check "app.js 含配对接口" "yes" "no"
+
+JARP="$(mktemp)"
+PLOAD=$(curl -sS -c "$JARP" -b "$JARP" -X POST "$BASE_URL/api/workspace/load" \
+  -H 'Content-Type: application/json' -d '{"sample":"pairing"}')
+PWID=$(echo "$PLOAD" | jq -r '.wid')
+[ -n "$PWID" ] && [ "$PWID" != "null" ] && check "配对样例返回 wid" "present" "present" || check "配对样例返回 wid" "present" "missing"
+PH=(-H "X-Workspace-Id: $PWID" -H 'Content-Type: application/json')
+PAIR_BODY=$(echo "$PLOAD" | jq -c '.workspace.pairing_defaults')
+check "配对默认每侧 6 条" "6" "$(echo "$PAIR_BODY" | jq -r '.forward_ids | length')"
+
+PSOLVE=$(curl -sS -b "$JARP" "${PH[@]}" -X POST "$BASE_URL/api/pairing/solve" -d "$PAIR_BODY")
+check "宽证据配对状态" "ok" "$(echo "$PSOLVE" | jq -r '.result.status')"
+check "宽证据共享偏差下界" "60" "$(echo "$PSOLVE" | jq -r '.result.skew_range_ms[0]')"
+check "宽证据共享偏差上界" "180" "$(echo "$PSOLVE" | jq -r '.result.skew_range_ms[1]')"
+check "最多可配对数" "4" "$(echo "$PSOLVE" | jq -r '.result.max_pairs')"
+check "宽证据已确认对数(歧义)" "2" "$(echo "$PSOLVE" | jq -r '.result.confirmed_count')"
+if echo "$PSOLVE" | jq -e '.result.confirmed_pairs | map(.forward_id+"<->"+.receive_id) | any(. == "log-gw-pay-fwd-01<->log-ds-pay-recv-01") and any(. == "log-gw-pay-fwd-02<->log-ds-pay-recv-02")' >/dev/null; then
+  check "宽证据确认锚点对" "true" "true"
+else
+  check "宽证据确认锚点对" "true" "false: $(echo "$PSOLVE" | jq -c '.result.confirmed_pairs[] | {f:.forward_id,r:.receive_id}')"
+fi
+# K2,2 歧义块：交叉配法出现在确定性最大配法中，且其公共偏差交集为空
+check "歧义块交叉配法入选(条数)" "1" "$(echo "$PSOLVE" | jq -r '[.result.matching[] | select(.forward_id=="log-gw-pay-fwd-03" and .receive_id=="log-ds-pay-recv-04")] | length')"
+check "宽证据交叉配法无公共δ" "null" "$(echo "$PSOLVE" | jq -r '.result.canonical_common_skew_ms')"
+
+# 提交一致直连补交（待校验期间配对不变）
+PSUP=$(curl -sS -b "$JARP" "${PH[@]}" -X POST "$BASE_URL/api/supplements" -d '{"sample":"supplement_ok"}')
+PBID=$(echo "$PSUP" | jq -r '.batch.id')
+check "配对工作区补交批次 pending" "pending" "$(echo "$PSUP" | jq -r '.batch.status')"
+PPENDING=$(curl -sS -b "$JARP" "${PH[@]}" -X POST "$BASE_URL/api/pairing/solve" -d "$PAIR_BODY")
+check "待校验期间确认数仍为 2" "2" "$(echo "$PPENDING" | jq -r '.result.confirmed_count')"
+
+# 校验生效 -> 紧区间，歧义消解为 4 对全确认
+PVER=$(curl -sS -b "$JARP" "${PH[@]}" -X POST "$BASE_URL/api/supplements/$PBID/verify" -d '{}')
+check "配对补交校验通过" "verified" "$(echo "$PVER" | jq -r '.batch.status')"
+PTIGHT=$(curl -sS -b "$JARP" "${PH[@]}" -X POST "$BASE_URL/api/pairing/solve" -d "$PAIR_BODY")
+check "紧证据偏差下界" "118" "$(echo "$PTIGHT" | jq -r '.result.skew_range_ms[0]')"
+check "紧证据偏差上界" "140" "$(echo "$PTIGHT" | jq -r '.result.skew_range_ms[1]')"
+check "收紧后最多配对数" "4" "$(echo "$PTIGHT" | jq -r '.result.max_pairs')"
+check "收紧后已确认对数" "4" "$(echo "$PTIGHT" | jq -r '.result.confirmed_count')"
+if echo "$PTIGHT" | jq -e '.result.confirmed_pairs | length == 4 and (map(.forward_id+"<->"+.receive_id) | sort) == ["log-gw-pay-fwd-01<->log-ds-pay-recv-01","log-gw-pay-fwd-02<->log-ds-pay-recv-02","log-gw-pay-fwd-03<->log-ds-pay-recv-03","log-gw-pay-fwd-04<->log-ds-pay-recv-04"]' >/dev/null; then
+  check "收紧后四对直连全部确认" "true" "true"
+else
+  check "收紧后四对直连全部确认" "true" "false: $(echo "$PTIGHT" | jq -c '[.result.confirmed_pairs[] | .forward_id+"<->"+.receive_id]')"
+fi
+check "紧配法公共δ区间" "118" "$(echo "$PTIGHT" | jq -r '.result.canonical_common_skew_ms[0]')"
+
+# 撤下生效批次 -> 按旧证据重算回 2 对确认
+PWD=$(curl -sS -b "$JARP" "${PH[@]}" -X POST "$BASE_URL/api/supplements/$PBID/withdraw" -d '{}')
+check "撤下接口状态" "withdrawn" "$(echo "$PWD" | jq -r '.batch.status')"
+check "撤下后有效探测不含直连" "false" "$(echo "$PWD" | jq -r '.workspace.effective_probe_ids | any(. == "probe-gw-ds-direct-ok")')"
+PWIDE=$(curl -sS -b "$JARP" "${PH[@]}" -X POST "$BASE_URL/api/pairing/solve" -d "$PAIR_BODY")
+check "撤下后偏差下界恢复" "60" "$(echo "$PWIDE" | jq -r '.result.skew_range_ms[0]')"
+check "撤下后确认数恢复" "2" "$(echo "$PWIDE" | jq -r '.result.confirmed_count')"
+
+# 重新生效 -> 再次收紧
+PRACT=$(curl -sS -b "$JARP" "${PH[@]}" -X POST "$BASE_URL/api/supplements/$PBID/reactivate" -d '{}')
+check "重新生效状态" "verified" "$(echo "$PRACT" | jq -r '.batch.status')"
+PAGAIN=$(curl -sS -b "$JARP" "${PH[@]}" -X POST "$BASE_URL/api/pairing/solve" -d "$PAIR_BODY")
+check "重新生效后确认数" "4" "$(echo "$PAGAIN" | jq -r '.result.confirmed_count')"
+rm -f "$JARP"
+
+echo "== 10. 配对证据异常样例：矛盾清空 / 缺证清空 =="
+for PSAMPLE in pairing_conflict pairing_noprobe; do
+  JARX="$(mktemp)"
+  PXLOAD=$(curl -sS -c "$JARX" -b "$JARX" -X POST "$BASE_URL/api/workspace/load" \
+    -H 'Content-Type: application/json' -d "{\"sample\":\"$PSAMPLE\"}")
+  PWIDX=$(echo "$PXLOAD" | jq -r '.wid')
+  PXBODY=$(echo "$PXLOAD" | jq -c '.workspace.pairing_defaults')
+  PXSOLVE=$(curl -sS -b "$JARX" -H "X-Workspace-Id: $PWIDX" -H 'Content-Type: application/json' \
+    -X POST "$BASE_URL/api/pairing/solve" -d "$PXBODY")
+  if [ "$PSAMPLE" == "pairing_conflict" ]; then
+    check "矛盾样例状态" "conflict" "$(echo "$PXSOLVE" | jq -r '.result.status')"
+    check "矛盾样例清空配对数" "0" "$(echo "$PXSOLVE" | jq -r '.result.max_pairs')"
+    check "矛盾样例含冲突探测" "true" "$(echo "$PXSOLVE" | jq -r '.result.conflicts[0].probe_ids | any(. == "probe-gw-ds-conflict")')"
+  else
+    check "缺证样例状态" "missing_evidence" "$(echo "$PXSOLVE" | jq -r '.result.status')"
+    check "缺证样例清空配对数" "0" "$(echo "$PXSOLVE" | jq -r '.result.max_pairs')"
+    check "缺证样例说明原因" "true" "$(echo "$PXSOLVE" | jq -r '.result.message | length > 20')"
+  fi
+  rm -f "$JARX"
+done
+
+echo "== 11. 配对接口输入校验 =="
+JARV="$(mktemp)"
+PVLOAD=$(curl -sS -c "$JARV" -b "$JARV" -X POST "$BASE_URL/api/workspace/load" \
+  -H 'Content-Type: application/json' -d '{"sample":"pairing"}')
+PWIDV=$(echo "$PVLOAD" | jq -r '.wid')
+PHV=(-H "X-Workspace-Id: $PWIDV" -H 'Content-Type: application/json')
+PVBODY=$(echo "$PVLOAD" | jq -c '.workspace.pairing_defaults')
+CODE=$(curl -sS -o /tmp/pv_cap.json -w '%{http_code}' -b "$JARV" "${PHV[@]}" -X POST "$BASE_URL/api/pairing/solve" \
+  -d "$(echo "$PVBODY" | jq -c '.forward_ids=[range(13)|"x"+tostring]')")
+check "每边超 12 条 HTTP 400" "400" "$CODE"
+CODE=$(curl -sS -o /tmp/pv_range.json -w '%{http_code}' -b "$JARV" "${PHV[@]}" -X POST "$BASE_URL/api/pairing/solve" \
+  -d "$(echo "$PVBODY" | jq -c '.latency_low=300 | .latency_high=100')")
+check "耗时范围倒置 HTTP 400" "400" "$CODE"
+CODE=$(curl -sS -o /tmp/pv_unknown.json -w '%{http_code}' -b "$JARV" "${PHV[@]}" -X POST "$BASE_URL/api/pairing/solve" \
+  -d "$(echo "$PVBODY" | jq -c '.forward_ids=["does-not-exist"]')")
+check "未知日志 HTTP 400" "400" "$CODE"
+CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/pairing/solve" \
+  -H 'Content-Type: application/json' -d '{"forward_ids":["a"],"receive_ids":["b"],"latency_low":0,"latency_high":10}')
+check "无工作区 HTTP 404" "404" "$CODE"
+rm -f "$JARV"
+
 echo
 echo "E2E 结果：PASS=$pass FAIL=$fail"
 [ "$fail" -eq 0 ]

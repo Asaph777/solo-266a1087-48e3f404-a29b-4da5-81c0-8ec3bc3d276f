@@ -8,6 +8,17 @@ const state = {
   wid: null,
   ws: null,
   history: [],
+  pair: {
+    wsId: null,            // 当前配对面板对应的工作区 id（用于识别新工作区）
+    fwd: new Set(),        // 选中的网关转发日志 id（≤12）
+    recv: new Set(),       // 选中的下游接收日志 id（≤12）
+    latLow: 0,
+    latHigh: 250,
+    interfaceFilter: "",   // 接口过滤（空 = 全部接口）
+    armed: false,          // 用户已配置过配对（载入样例或手动计算后置真）
+    resp: null,            // 最近一次 /api/pairing/solve 响应
+    solving: false,
+  },
 };
 
 const VERDICT_META = {
@@ -238,7 +249,7 @@ function renderWorkspace() {
     return;
   }
   badge.className = "chip chip-ok";
-  badge.innerHTML = `<span class="dot"></span>已载入：${esc(ws.name)}（${ws.events.length} 事件 / ${ws.probes.length} 原探测 / ${ws.batches.length} 补交批次）`;
+  badge.innerHTML = `<span class="dot"></span>已载入：${esc(ws.name)}（${ws.events.length} 事件 / ${(ws.logs || []).length} 配对日志 / ${ws.probes.length} 原探测 / ${ws.batches.length} 补交批次）`;
 
   $("#eventCount").textContent = ws.events.length;
   $("#probeCount").textContent = ws.probes.length;
@@ -248,6 +259,7 @@ function renderWorkspace() {
   populateSelects();
   renderBatches();
   renderHistory();
+  renderPairing();
 
   if (ws.parse_issues && ws.parse_issues.length) {
     flashMessages("#loadMessages", ws.parse_issues, "msg-warn");
@@ -337,6 +349,9 @@ function populateSelects() {
 /* ---------------- 核对 ---------------- */
 async function runCheck(aId, bId) {
   if (!state.ws) { toast("请先载入复盘数据", "error"); return; }
+  // 配对样例工作区可能只有 logs 没有 events：事件核对无意义，静默返回
+  // （配对面板会自行重算），避免补交批次操作后弹出误导性提示。
+  if (!state.ws.events || !state.ws.events.length) return;
   aId = aId || $("#selectA").value;
   bId = bId || $("#selectB").value;
   if (!aId || !bId) { toast("请选择两条事件", "error"); return; }
@@ -444,20 +459,26 @@ function renderBatches() {
     const statusMap = {
       pending: ['<span class="status-pill status-bad" style="background:var(--amber-soft);color:var(--amber)">⏳ 待校验</span>',
         `<div class="verdict-inline pending">补交已提交，<strong>校验期间核对仍使用原记录</strong>；点击“执行校验”进行结构与全局一致性检查。</div>`],
-      verified: ['<span class="status-pill status-ok">✓ 校验通过 · 已合并</span>',
+      verified: ['<span class="status-pill status-ok">✓ 校验通过 · 已生效</span>',
         `<div class="verdict-inline ok">${esc(b.verification?.message || "校验通过，已合并")}（合并后共 ${b.verification?.merged_probe_count ?? b.probe_count} 条探测）</div>`],
       rejected: ['<span class="status-pill status-bad">✗ 校验未通过 · 未合并</span>',
         `<div class="verdict-inline bad">${esc(b.verification?.message || "校验未通过")}</div>`],
+      withdrawn: ['<span class="status-pill status-wait" style="background:var(--slate-soft);color:var(--slate)">⏸ 已撤下 · 不参与推算</span>',
+        `<div class="verdict-inline pending">${esc(b.verification?.message || "该生效批次已被撤下，事件核对与⑤日志配对已按剩余有效探测重算。")}</div>`],
     };
     const [badge, inline] = statusMap[b.status] || ["", ""];
     const issues = (b.issues || []).filter((i) => i.code !== "probe_id_generated" && i.code !== "event_id_generated");
+    const batchConflicts = b.status === "rejected" ? (b.verification?.conflicts || [])
+      : (b.status === "withdrawn" && b.verification?.reactivate_blocked ? (b.verification.conflicts || []) : []);
     return `<div class="batch-card" data-batch="${esc(b.id)}">
       <div class="batch-head">
         <span class="batch-name">📎 ${esc(b.filename)}</span>
         ${badge}
-        <span class="batch-time">提交于 ${esc(b.created_at)}${b.verified_at ? " ｜ 校验于 " + esc(b.verified_at) : ""}</span>
+        <span class="batch-time">提交于 ${esc(b.created_at)}${b.verified_at ? " ｜ 校验于 " + esc(b.verified_at) : ""}${b.withdrawn_at ? " ｜ 撤下于 " + esc(b.withdrawn_at) : ""}</span>
         <span class="batch-actions">
           ${b.status === "pending" ? `<button class="btn btn-primary btn-sm" data-verify="${esc(b.id)}">执行校验</button>` : ""}
+          ${b.status === "verified" ? `<button class="btn btn-secondary btn-sm" data-withdraw="${esc(b.id)}">撤下</button>` : ""}
+          ${b.status === "withdrawn" ? `<button class="btn btn-primary btn-sm" data-reactivate="${esc(b.id)}">重新生效</button>` : ""}
           <button class="btn btn-danger-ghost btn-sm" data-discard="${esc(b.id)}">丢弃</button>
         </span>
       </div>
@@ -465,7 +486,7 @@ function renderBatches() {
         <div class="batch-probe-ids">${b.probe_ids.map((id) => `<span class="host-chip">${esc(id)}</span>`).join("")}</div>
         ${issues.length ? `<div class="msg msg-warn" style="margin:6px 0">⚠️ <div><ul>${issues.map((i) => `<li>${esc(i.message)}</li>`).join("")}</ul></div></div>` : ""}
         ${inline}
-        ${b.status === "rejected" && b.verification ? conflictsHtml(b.verification.conflicts || []) : ""}
+        ${batchConflicts.length ? conflictsHtml(batchConflicts) : ""}
       </div>
     </div>`;
   }).join("");
@@ -521,6 +542,451 @@ async function discardBatch(bid) {
     await runCheck();
   } catch (e) {
     toast("丢弃失败：" + e.message, "error");
+  }
+}
+
+async function withdrawBatch(bid) {
+  if (!confirm("撤下该已生效批次？撤下后它不再参与核对与配对，页面将按剩余有效探测重算。")) return;
+  try {
+    const resp = await api(`/api/supplements/${encodeURIComponent(bid)}/withdraw`, { method: "POST", body: {} });
+    applyWorkspace(resp);
+    toast("生效批次已撤下，配对与核对已按新证据重算", "ok");
+    await runCheck();
+  } catch (e) {
+    toast("撤下失败：" + e.message, "error");
+  }
+}
+
+async function reactivateBatch(bid) {
+  try {
+    const resp = await api(`/api/supplements/${encodeURIComponent(bid)}/reactivate`, { method: "POST", body: {} });
+    applyWorkspace(resp);
+    if (resp.conflicts && resp.conflicts.length) {
+      toast("重新生效失败：合并后探测矛盾，批次保持撤下", "error");
+    } else {
+      toast("批次已重新生效，配对与核对已重算", "ok");
+    }
+    await runCheck();
+  } catch (e) {
+    toast("重新生效失败：" + e.message, "error");
+  }
+}
+
+/* ---------------- ⑤ 同接口日志配对 ---------------- */
+const PAIR_MAX_PER_SIDE = 12;
+
+function pairShortId(id) {
+  const s = String(id || "");
+  const stripped = s.replace(/^log-(gw|ds)-pay-/, "").replace(/^log-/, "");
+  return stripped.length > 22 ? stripped.slice(0, 21) + "…" : stripped;
+}
+
+function pairStatusMap() {
+  const map = new Map();
+  const res = state.pair.resp && state.pair.resp.result;
+  if (res && res.status === "ok" && Array.isArray(res.logs)) {
+    for (const l of res.logs) map.set(l.id, l);
+  }
+  return map;
+}
+
+function renderPairLogList(container, logs, side) {
+  const selected = side === "forward" ? state.pair.fwd : state.pair.recv;
+  const statusMap = pairStatusMap();
+  if (!logs.length) {
+    container.innerHTML = `<div class="pair-list-empty">${side === "forward" ? "没有 direction=forward 的网关转发日志" : "没有 direction=receive 的下游接收日志"}</div>`;
+    return;
+  }
+  container.innerHTML = logs.map((l) => {
+    const st = statusMap.get(l.id);
+    const checked = selected.has(l.id) ? "checked" : "";
+    const badge = st
+      ? (st.status === "confirmed"
+        ? `<span class="status-pill status-ok pair-row-badge">✓ 已确认</span>`
+        : `<span class="status-pill status-wait pair-row-badge">待查</span>`)
+      : "";
+    const rowCls = st && st.status === "confirmed" ? "pair-log-item is-confirmed" : "";
+    return `<label class="pair-log-item ${rowCls}" title="${esc(l.message || l.id)}">
+      <input type="checkbox" data-pair-check="${side}" value="${esc(l.id)}" ${checked} />
+      <span class="pli-body">
+        <span class="pli-line1">
+          <span class="event-id">${esc(l.id)}</span>
+          ${badge}
+        </span>
+        <span class="pli-line2">
+          <span class="host-tag" style="border-color:${hostColor(l.host)}55;color:${hostColor(l.host)}">${esc(l.host)}</span>
+          <span class="pli-iface">${esc(l.interface || "（未标注接口）")}</span>
+          <span class="mono pli-time">${fmtMs(l.ts_ms)} · ${l.ts_ms}</span>
+        </span>
+        ${l.message ? `<span class="pli-msg">${esc(l.message)}</span>` : ""}
+      </span>
+    </label>`;
+  }).join("");
+}
+
+function pairSideLogs(side) {
+  const ws = state.ws;
+  const logs = (ws && ws.logs) || [];
+  const dir = side === "forward" ? "forward" : "receive";
+  const filtered = logs.filter((l) => l.direction === dir);
+  const iface = state.pair.interfaceFilter;
+  return iface ? filtered.filter((l) => l.interface === iface) : filtered;
+}
+
+function renderPairLists() {
+  const ws = state.ws;
+  if (!ws) return;
+  renderPairLogList($("#pairFwdList"), pairSideLogs("forward"), "forward");
+  renderPairLogList($("#pairRecvList"), pairSideLogs("receive"), "receive");
+  updatePairCounts();
+}
+
+function updatePairCounts() {
+  $("#pairFwdCount").textContent = `已选 ${state.pair.fwd.size}/${PAIR_MAX_PER_SIDE}`;
+  $("#pairRecvCount").textContent = `已选 ${state.pair.recv.size}/${PAIR_MAX_PER_SIDE}`;
+  $("#pairFwdCount").classList.toggle("count-over", state.pair.fwd.size > PAIR_MAX_PER_SIDE);
+  $("#pairRecvCount").classList.toggle("count-over", state.pair.recv.size > PAIR_MAX_PER_SIDE);
+}
+
+function renderPairEvidence() {
+  const bar = $("#pairEvidenceBar");
+  const ws = state.ws;
+  if (!ws) { bar.innerHTML = `<div class="pair-evidence-empty">尚未载入工作区。</div>`; return; }
+  const res = state.pair.resp && state.pair.resp.result;
+  const batches = ws.batches || [];
+  const verified = batches.filter((b) => b.status === "verified");
+  const withdrawn = batches.filter((b) => b.status === "withdrawn");
+  const pending = batches.filter((b) => b.status === "pending");
+  let html = `<div class="pe-title">🧭 对时证据（当前生效）</div>`;
+  if (res && res.status === "ok") {
+    html += `<div class="pe-row">${esc(res.host_forward)} → ${esc(res.host_receive)}：共享偏差 δ ∈ <strong>[${res.skew_range_ms[0]}, ${res.skew_range_ms[1]}]</strong> ms${res.skew_same_host ? "（同主机抵消）" : ""}</div>`;
+  } else if (res && (res.status === "conflict")) {
+    html += `<div class="pe-row pe-bad">生效探测矛盾，无可行偏差区间（配对已清空）</div>`;
+  } else if (res && res.status === "missing_evidence") {
+    html += `<div class="pe-row pe-warn">两主机间探测不连通，偏差区间无法限定（配对已清空）</div>`;
+  } else {
+    const g = ws.graph || {};
+    html += `<div class="pe-row">有效探测 ${g.probe_count ?? (ws.effective_probe_ids || []).length} 条；载入/计算后显示网关↔下游偏差区间。</div>`;
+  }
+  html += `<div class="pe-batches">
+    <span class="status-pill status-ok">原记录 ${(ws.probes || []).length} 条</span>
+    ${verified.map((b) => `<span class="status-pill status-sup" title="${esc(b.id)}">✓ 生效补交 ${esc((b.probe_ids || []).length)} 条</span>`).join("")}
+    ${withdrawn.map((b) => `<span class="status-pill status-wait" title="${esc(b.id)}">⏸ 已撤下 ${esc((b.probe_ids || []).length)} 条</span>`).join("")}
+    ${pending.map((b) => `<span class="status-pill status-pending">⏳ 待校验 ${esc((b.probe_ids || []).length)} 条</span>`).join("")}
+  </div>`;
+  bar.innerHTML = html;
+}
+
+function renderPairing() {
+  const ws = state.ws;
+  if (!ws || !$("#pairFwdList")) return;
+  const p = state.pair;
+  const logs = ws.logs || [];
+  $("#pairLogCount").textContent = logs.length;
+
+  // 工作区切换（载入新样例/上传/恢复会话）：重置选择并应用样例自带默认值。
+  if (p.wsId !== ws.id) {
+    p.wsId = ws.id;
+    p.fwd = new Set();
+    p.recv = new Set();
+    p.resp = null;
+    p.armed = false;
+    p.interfaceFilter = "";
+    // 填充接口过滤下拉（按出现顺序去重）。
+    const ifaces = [];
+    for (const l of logs) {
+      const ic = l.interface || "";
+      if (ic && !ifaces.includes(ic)) ifaces.push(ic);
+    }
+    const ifSel = $("#pairInterfaceFilter");
+    if (ifSel) {
+      ifSel.innerHTML = `<option value="">全部接口（请人工确保两侧选的是同一接口）</option>` +
+        ifaces.map((ic) => `<option value="${esc(ic)}">${esc(ic)}</option>`).join("");
+      ifSel.value = "";
+    }
+    const d = ws.pairing_defaults || {};
+    const byId = new Map(logs.map((l) => [l.id, l]));
+    if (Array.isArray(d.forward_ids)) d.forward_ids.forEach((id) => { if (byId.has(id)) p.fwd.add(String(id)); });
+    if (Array.isArray(d.receive_ids)) d.receive_ids.forEach((id) => { if (byId.has(id)) p.recv.add(String(id)); });
+    if (Number.isFinite(Number(d.latency_low))) p.latLow = Number(d.latency_low);
+    if (Number.isFinite(Number(d.latency_high))) p.latHigh = Number(d.latency_high);
+    if (p.fwd.size && p.recv.size) p.armed = true;
+    $("#pairConflictPanel").innerHTML = "";
+    if (p.armed) {
+      $("#pairResult").innerHTML = `<div class="placeholder"><span class="spinner" style="border-color:rgba(47,95,224,.35);border-top-color:var(--primary)"></span> 已应用样例默认选择，正在按当前生效探测计算配对…</div>`;
+    } else if (!logs.length) {
+      $("#pairResult").innerHTML = `<div class="placeholder">当前工作区没有配对日志。点击上方「📦 载入配对样例」体验“歧义配对 → 补交收紧 → 撤下重算”，或上传含 <code>logs</code>（每条含 <code>id / host / ts_ms / interface / direction=forward|receive</code>）的 JSON 合并包。</div>`;
+    } else {
+      $("#pairResult").innerHTML = `<div class="placeholder">请勾选两侧同一接口的日志（每边最多 12 条）并填写耗时范围，然后点击「计算最大配对」。</div>`;
+    }
+  }
+
+  $("#pairLatLow").value = p.latLow;
+  $("#pairLatHigh").value = p.latHigh;
+
+  const fwdLogs = logs.filter((l) => l.direction === "forward");
+  const recvLogs = logs.filter((l) => l.direction === "receive");
+  const fHosts = [...new Set(fwdLogs.map((l) => l.host))];
+  const rHosts = [...new Set(recvLogs.map((l) => l.host))];
+  $("#pairFwdHost").textContent = fHosts.length ? `· ${fHosts.join(", ")}` : "";
+  $("#pairRecvHost").textContent = rHosts.length ? `· ${rHosts.join(", ")}` : "";
+
+  renderPairLists();
+  renderPairEvidence();
+
+  // 同一工作区的证据变化（校验生效/撤下/重新生效）或新样例默认值：自动重算。
+  if (p.armed && p.fwd.size && p.recv.size) {
+    void solvePairing({ auto: true });
+  }
+}
+
+function syncPairRangeFromInputs() {
+  const lo = parseInt($("#pairLatLow").value, 10);
+  const hi = parseInt($("#pairLatHigh").value, 10);
+  if (Number.isFinite(lo)) state.pair.latLow = lo;
+  if (Number.isFinite(hi)) state.pair.latHigh = hi;
+}
+
+async function solvePairing(opts = {}) {
+  const p = state.pair;
+  if (!state.ws) { toast("请先载入复盘数据", "error"); return; }
+  syncPairRangeFromInputs();
+  if (!p.fwd.size || !p.recv.size) {
+    if (!opts.auto) toast("请至少各选择一条转发与接收日志", "error");
+    return;
+  }
+  if (!Number.isFinite(p.latLow) || !Number.isFinite(p.latHigh) || p.latLow > p.latHigh) {
+    toast("请填写合法的单程耗时范围（下界 ≤ 上界，整数毫秒）", "error");
+    return;
+  }
+  const btn = $("#pairSolveBtn");
+  if (!opts.auto) {
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner"></span> 配对求解中…`;
+  }
+  try {
+    const data = await api("/api/pairing/solve", {
+      method: "POST",
+      body: {
+        forward_ids: Array.from(p.fwd),
+        receive_ids: Array.from(p.recv),
+        latency_low: p.latLow,
+        latency_high: p.latHigh,
+      },
+    });
+    p.resp = data;
+    renderPairResult(data);
+    renderPairLists();
+    renderPairEvidence();
+  } catch (e) {
+    p.resp = null;
+    $("#pairConflictPanel").innerHTML = "";
+    $("#pairResult").innerHTML = `<div class="verdict-card verdict-conflict">
+      <div class="verdict-top"><span class="verdict-icon">⚠️</span>
+      <span class="verdict-title">配对计算失败：${esc(e.message)}</span></div>
+      <div class="verdict-sub">请检查选择数量（每边 ≤ 12）、日志是否属于当前工作区与耗时范围是否合法。</div></div>`;
+    if (!opts.auto) toast("配对计算失败：" + e.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "计算最大配对";
+  }
+}
+
+function pairDiagram(res) {
+  const logs = res.logs || [];
+  const left = logs.filter((l) => l.side === "forward");
+  const right = logs.filter((l) => l.side === "receive");
+  const W = 920;
+  const rowH = 42;
+  const H = Math.max(300, Math.max(left.length, right.length) * rowH + 56);
+  const xL = 235, xR = 685, y0 = 34;
+  const yFor = (i, n) => y0 + i * ((H - 64) / Math.max(1, n - 1 || 1)) + 10;
+  const pos = new Map();
+  left.forEach((l, i) => pos.set(l.id, { x: xL, y: yFor(i, left.length), side: "l" }));
+  right.forEach((l, i) => pos.set(l.id, { x: xR, y: yFor(i, right.length), side: "r" }));
+
+  const confirmed = new Set(res.confirmed_pairs.map((e) => `${e.forward_id}~~${e.receive_id}`));
+  const canonical = new Set((res.matching || []).map((e) => `${e.forward_id}~~${e.receive_id}`));
+  let lines = "";
+  for (const e of res.edges || []) {
+    if (!e.eligible) continue;
+    const a = pos.get(e.forward_id), b = pos.get(e.receive_id);
+    if (!a || !b) continue;
+    const key = `${e.forward_id}~~${e.receive_id}`;
+    let cls = "pd-edge";
+    let stroke = "#94a3b8", width = 1.3, op = 0.5;
+    if (confirmed.has(key)) { stroke = "#15803d"; width = 3.2; op = 0.95; cls = "pd-edge-confirmed"; }
+    else if (canonical.has(key)) { stroke = "#b45309"; width = 2.2; op = 0.85; cls = "pd-edge-canon"; }
+    lines += `<line class="${cls}" x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}"
+      stroke="${stroke}" stroke-width="${width}" opacity="${op}"
+      ${canonical.has(key) && !confirmed.has(key) ? 'stroke-dasharray="7 5"' : ""}>
+      <title>${esc(pairShortId(e.forward_id))} ↔ ${esc(pairShortId(e.receive_id))}｜Δ=${e.delta_local_ms}ms｜换算耗时 ${fmtRange(e.latency_interval_ms)}｜填写 ${fmtRange(e.user_range_ms)}${e.forced ? "｜已确认" : ""}</title></line>`;
+  }
+  const nodes = logs.map((l) => {
+    const p = pos.get(l.id);
+    if (!p) return "";
+    const isConf = l.status === "confirmed";
+    const fill = isConf ? "#15803d" : "#ffffff";
+    const stroke = isConf ? "#15803d" : "#94a3b8";
+    const label = pairShortId(l.id);
+    const time = l.ts_ms;
+    if (p.side === "l") {
+      return `<circle cx="${p.x}" cy="${p.y}" r="7" fill="${fill}" stroke="${stroke}" stroke-width="2.4"/>
+        <text x="${p.x - 14}" y="${p.y - 2}" text-anchor="end" class="pd-label ${isConf ? "pd-label-conf" : ""}">${esc(label)}</text>
+        <text x="${p.x - 14}" y="${p.y + 13}" text-anchor="end" class="pd-time">${time}</text>`;
+    }
+    return `<circle cx="${p.x}" cy="${p.y}" r="7" fill="${fill}" stroke="${stroke}" stroke-width="2.4"/>
+      <text x="${p.x + 14}" y="${p.y - 2}" text-anchor="start" class="pd-label ${isConf ? "pd-label-conf" : ""}">${esc(label)}</text>
+      <text x="${p.x + 14}" y="${p.y + 13}" text-anchor="start" class="pd-time">${time}</text>`;
+  }).join("");
+
+  return `<svg class="pair-diagram" viewBox="0 0 ${W} ${H}" role="img" aria-label="两侧日志配对二分图">
+    <text x="${xL}" y="18" text-anchor="middle" class="pd-side-title">网关转发（${left.length}）</text>
+    <text x="${xR}" y="18" text-anchor="middle" class="pd-side-title">下游接收（${right.length}）</text>
+    ${lines}${nodes}
+  </svg>
+  <div class="pd-legend">
+    <span><i class="pd-swatch" style="background:#15803d"></i> 已确认对（所有最大配法必经）</span>
+    <span><i class="pd-swatch pd-swatch-dash" style="border-top:3px dashed #b45309"></i> 一个确定性最大配法中的待查对</span>
+    <span><i class="pd-swatch" style="background:#94a3b8;opacity:.6"></i> 其他候选边</span>
+  </div>`;
+}
+
+function pairEdgeRow(e) {
+  return `<tr class="${e.forced ? "pair-row-confirmed" : ""}">
+    <td>${e.forced
+      ? '<span class="status-pill status-ok">✓ 已确认</span>'
+      : (e.in_display_matching ? '<span class="status-pill status-wait">待查 · 当前配法</span>'
+        : '<span class="status-pill status-pending">候选</span>')}</td>
+    <td><span class="event-id">${esc(e.forward_id)}</span><div class="event-msg">${esc(e.forward.host)} · ${fmtMs(e.forward.ts_ms)}</div></td>
+    <td><span class="event-id">${esc(e.receive_id)}</span><div class="event-msg">${esc(e.receive.host)} · ${fmtMs(e.receive.ts_ms)}</div></td>
+    <td class="mono-cell">${e.delta_local_ms}</td>
+    <td class="mono-cell">${fmtRange(e.latency_interval_ms)}</td>
+    <td class="mono-cell">${e.range_overlap_ms ? fmtRange(e.range_overlap_ms) : "—"}</td>
+    <td class="mono-cell">${e.feasible_skew_range_ms ? fmtRange(e.feasible_skew_range_ms) : "—"}</td>
+  </tr>`;
+}
+
+function renderPairResult(data) {
+  const res = data.result;
+  const panel = $("#pairResult");
+  const conflictBox = $("#pairConflictPanel");
+  if (res.status === "conflict") {
+    conflictBox.innerHTML = conflictsHtml(res.conflicts || []);
+    panel.innerHTML = `<div class="verdict-card verdict-conflict pair-cleared-card" data-pair-cleared="conflict">
+      <div class="verdict-top"><span class="verdict-icon">⛔</span>
+      <span class="verdict-title">对时证据互相矛盾，已清空配对</span></div>
+      <div class="verdict-sub">${esc(res.message)}</div>
+      <div class="method-box">涉及主机：${esc(res.host_forward)} ↔ ${esc(res.host_receive)}；有效探测 ${(res.effective_probe_ids || []).length} 条。
+        冲突探测明细见下方红色面板；处理后（撤下/丢弃矛盾批次或修正记录）本页会按新证据自动重算。</div>
+    </div>`;
+    return;
+  }
+  if (res.status === "missing_evidence") {
+    const reach = res.host_reachability || {};
+    conflictBox.innerHTML = "";
+    panel.innerHTML = `<div class="verdict-card verdict-missing pair-cleared-card" data-pair-cleared="missing">
+      <div class="verdict-top"><span class="verdict-icon">🧭</span>
+      <span class="verdict-title">对时证据不足，已清空配对</span></div>
+      <div class="verdict-sub">${esc(res.message)}</div>
+      <div class="method-box">
+        ${esc(reach.from_a_host || res.host_forward)} 当前可达：${(reach.reachable || []).map(esc).join("、") || "（无）"}<br/>
+        ${esc(reach.from_b_host || res.host_receive)} 当前可达：${(reach.reachable_b || reach.reachable || []).map(esc).join("、") || "（无）"}
+      </div>
+    </div>`;
+    return;
+  }
+  if (res.status === "multiple_hosts") {
+    conflictBox.innerHTML = "";
+    panel.innerHTML = `<div class="verdict-card verdict-undetermined pair-cleared-card" data-pair-cleared="hosts">
+      <div class="verdict-top"><span class="verdict-icon">🧩</span>
+      <span class="verdict-title">每侧需要收敛到同一台主机</span></div>
+      <div class="verdict-sub">${esc(res.message)}</div>
+    </div>`;
+    return;
+  }
+
+  conflictBox.innerHTML = "";
+  const pendingLogs = (res.logs || []).filter((l) => l.status === "pending");
+  const confirmedLogCount = (res.logs || []).filter((l) => l.status === "confirmed").length;
+  const nonForcedEligible = (res.edges || []).filter((e) => e.eligible && !e.forced);
+  const metrics = `
+    <div class="result-grid pair-metrics">
+      <div class="metric metric-max"><div class="m-label">最多可配对数</div>
+        <div class="m-value">${res.max_pairs} <span class="m-unit">对</span></div></div>
+      <div class="metric"><div class="m-label">已确认对（所有最大配法必经）</div>
+        <div class="m-value" style="color:var(--green)">${res.confirmed_count} <span class="m-unit">对</span></div></div>
+      <div class="metric"><div class="m-label">已确认日志 / 待查日志</div>
+        <div class="m-value">${confirmedLogCount} / ${pendingLogs.length}</div></div>
+      <div class="metric"><div class="m-label">共享偏差 δ 区间（生效探测）</div>
+        <div class="m-value" style="font-size:13.5px">${fmtRange(res.skew_range_ms)} ms</div></div>
+      <div class="metric"><div class="m-label">填写单程耗时范围</div>
+        <div class="m-value" style="font-size:13.5px">${fmtRange(res.latency_range_ms)} ms（含端点）</div></div>
+    </div>`;
+
+  const confirmedTable = res.confirmed_pairs.length ? `
+    <div class="pair-section">
+      <h3 class="pair-section-title confirmed-title">✓ 已确认日志对（${res.confirmed_pairs.length}）<small>在所有达到 ${res.max_pairs} 对的配法中都出现</small></h3>
+      <div class="table-wrap"><table class="data-table pair-table">
+        <thead><tr><th>判定</th><th>网关转发日志</th><th>下游接收日志</th><th>本地 Δ (ms)</th><th>换算单程耗时区间</th><th>与填写范围交集</th><th>可行 δ 交集</th></tr></thead>
+        <tbody>${res.confirmed_pairs.map(pairEdgeRow).join("")}</tbody>
+      </table></div>
+    </div>` : `<div class="pair-section"><h3 class="pair-section-title confirmed-title">✓ 已确认日志对（0）</h3>
+      <div class="placeholder" style="padding:16px">当前候选图中没有任何边出现在全部最大配法里；所有入选日志均为待查，请结合候选边人工复核或收紧耗时范围/补充对时探测。</div></div>`;
+
+  const candidateTable = nonForcedEligible.length ? `
+    <div class="pair-section">
+      <h3 class="pair-section-title pending-title">◌ 待查候选边（${nonForcedEligible.length}）<small>出现在部分最大配法中，或属于一个确定性最大配法</small></h3>
+      <div class="table-wrap"><table class="data-table pair-table">
+        <thead><tr><th>判定</th><th>网关转发日志</th><th>下游接收日志</th><th>本地 Δ (ms)</th><th>换算单程耗时区间</th><th>与填写范围交集</th><th>可行 δ 交集</th></tr></thead>
+        <tbody>${nonForcedEligible.map(pairEdgeRow).join("")}</tbody>
+      </table></div>
+    </div>` : "";
+
+  const pendingChips = pendingLogs.length ? `
+    <div class="pair-section">
+      <h3 class="pair-section-title pending-title">⏳ 待查日志（${pendingLogs.length}）</h3>
+      <div class="pending-chip-grid">
+        ${pendingLogs.map((l) => `
+          <span class="pending-chip" title="${esc(l.message || l.id)}">
+            <span class="status-pill status-wait">待查</span>
+            <span class="event-id">${esc(l.id)}</span>
+            <span class="host-tag">${esc(l.host)}</span>
+            <span class="mono">${l.ts_ms}</span>
+            <span class="pending-partner">${l.candidate_degree === 0 ? "无候选边" : `候选 ${l.candidate_degree} 条${l.canonical_partner_id ? " · 配法建议 " + esc(pairShortId(l.canonical_partner_id)) : ""}`}</span>
+          </span>`).join("")}
+      </div>
+    </div>` : `<div class="pair-section"><h3 class="pair-section-title confirmed-title">✓ 全部入选日志均已确认</h3></div>`;
+
+  const commonNote = res.canonical_common_skew_ms
+    ? `<div class="method-box">当前确定性最大配法可由<strong>同一个</strong>偏差取值解释：δ ∈ ${fmtRange(res.canonical_common_skew_ms)} ms（与探测区间 ${fmtRange(res.skew_range_ms)} 的交集）。</div>`
+    : `<div class="method-box pair-common-warn">注意：Kuhn 给出的确定性最大配法中各对所需的偏差区间没有公共交集（即该配法不能由单一共享 δ 同时解释）；这正是存在配对歧义的表现——这些边均未被标为已确认，请以绿色已确认对为准并参考候选边人工裁定。</div>`;
+
+  panel.innerHTML = `
+    <div class="pair-result-head">
+      <div class="pair-big-number">${res.max_pairs}<span>对 · 最多可配</span></div>
+      <div class="pair-result-msg">${esc(res.message)}</div>
+    </div>
+    ${metrics}
+    <div class="pair-diagram-wrap">${pairDiagram(res)}</div>
+    ${commonNote}
+    ${confirmedTable}
+    ${candidateTable}
+    ${pendingChips}`;
+}
+
+async function loadPairingSample(key) {
+  if (!key) return;
+  try {
+    const resp = await api("/api/workspace/load", { method: "POST", body: { sample: key } });
+    state.history = [];
+    applyWorkspace(resp);
+    flashMessages("#loadMessages", resp.issues || [], "msg-warn");
+    const label = key === "pairing" ? "配对样例（歧义+证据变化）" : key === "pairing_conflict" ? "矛盾证据配对样例" : "缺证配对样例";
+    toast(`已载入${label}，配对已按默认设置计算`, "ok");
+    $("#pairingCard").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (e) {
+    toast("配对样例载入失败：" + e.message, "error");
   }
 }
 
@@ -593,9 +1059,95 @@ function bindEvents() {
   $("#batchList").addEventListener("click", (ev) => {
     const v = ev.target.closest("[data-verify]");
     const d = ev.target.closest("[data-discard]");
+    const w = ev.target.closest("[data-withdraw]");
+    const r = ev.target.closest("[data-reactivate]");
     if (v) verifyBatch(v.dataset.verify);
     if (d) discardBatch(d.dataset.discard);
+    if (w) withdrawBatch(w.dataset.withdraw);
+    if (r) reactivateBatch(r.dataset.reactivate);
   });
+
+  // ⑤ 配对面板事件
+  $("#pairSolveBtn").addEventListener("click", () => solvePairing());
+  $("#pairLatLow").addEventListener("change", () => {
+    syncPairRangeFromInputs();
+    if (state.pair.armed) solvePairing();
+  });
+  $("#pairLatHigh").addEventListener("change", () => {
+    syncPairRangeFromInputs();
+    if (state.pair.armed) solvePairing();
+  });
+  $("#pairFwdList").addEventListener("change", (ev) => {
+    const cb = ev.target.closest('input[data-pair-check="forward"]');
+    if (!cb) return;
+    const id = cb.value;
+    if (cb.checked) {
+      if (state.pair.fwd.size >= PAIR_MAX_PER_SIDE) {
+        cb.checked = false;
+        toast(`每边最多选择 ${PAIR_MAX_PER_SIDE} 条日志`, "error");
+        return;
+      }
+      state.pair.fwd.add(id);
+    } else {
+      state.pair.fwd.delete(id);
+    }
+    state.pair.armed = true;
+    updatePairCounts();
+    solvePairing();
+  });
+  $("#pairRecvList").addEventListener("change", (ev) => {
+    const cb = ev.target.closest('input[data-pair-check="receive"]');
+    if (!cb) return;
+    const id = cb.value;
+    if (cb.checked) {
+      if (state.pair.recv.size >= PAIR_MAX_PER_SIDE) {
+        cb.checked = false;
+        toast(`每边最多选择 ${PAIR_MAX_PER_SIDE} 条日志`, "error");
+        return;
+      }
+      state.pair.recv.add(id);
+    } else {
+      state.pair.recv.delete(id);
+    }
+    state.pair.armed = true;
+    updatePairCounts();
+    solvePairing();
+  });
+  $("#pairFwdAll").addEventListener("click", () => {
+    state.pair.fwd = new Set(pairSideLogs("forward").slice(0, PAIR_MAX_PER_SIDE).map((l) => l.id));
+    state.pair.armed = true;
+    renderPairLists();
+    solvePairing();
+  });
+  $("#pairRecvAll").addEventListener("click", () => {
+    state.pair.recv = new Set(pairSideLogs("receive").slice(0, PAIR_MAX_PER_SIDE).map((l) => l.id));
+    state.pair.armed = true;
+    renderPairLists();
+    solvePairing();
+  });
+  $("#pairInterfaceFilter").addEventListener("change", (ev) => {
+    state.pair.interfaceFilter = ev.target.value || "";
+    renderPairLists();
+  });
+  $("#pairFwdClear").addEventListener("click", () => {
+    state.pair.fwd = new Set();
+    state.pair.resp = null;
+    renderPairLists();
+    renderPairEvidence();
+    $("#pairResult").innerHTML = `<div class="placeholder">已清空转发侧选择。</div>`;
+    $("#pairConflictPanel").innerHTML = "";
+  });
+  $("#pairRecvClear").addEventListener("click", () => {
+    state.pair.recv = new Set();
+    state.pair.resp = null;
+    renderPairLists();
+    renderPairEvidence();
+    $("#pairResult").innerHTML = `<div class="placeholder">已清空接收侧选择。</div>`;
+    $("#pairConflictPanel").innerHTML = "";
+  });
+  $$("[data-pair-sample]").forEach((btn) =>
+    btn.addEventListener("click", () => loadPairingSample(btn.dataset.pairSample)));
+  $("#pairSampleBtn").addEventListener("click", () => loadPairingSample("pairing"));
 
   // 历史重新核对
   $("#historyTable tbody").addEventListener("click", (ev) => {
@@ -621,25 +1173,33 @@ function bindEvents() {
   zone.addEventListener("drop", async (e) => {
     const files = Array.from(e.dataTransfer.files || []).filter((f) => f.name.endsWith(".json"));
     if (!files.length) { toast("请拖入 .json 文件", "error"); return; }
-    let events = [], probes = [];
+    let events = [], probes = [], logs = [];
     for (const f of files) {
       try {
         const data = JSON.parse(await f.text());
         if (Array.isArray(data)) {
           const looksLikeProbe = data.some((x) => x && ("t_req_send_src" in x || "req_send_src" in x || "t1" in x));
-          if (looksLikeProbe) probes.push(...data); else events.push(...data);
+          const looksLikeLog = data.some((x) => x && (("direction" in x) || ("interface" in x) || ("path" in x)) && !("t_req_send_src" in x));
+          if (looksLikeProbe) probes.push(...data);
+          else if (looksLikeLog) logs.push(...data);
+          else events.push(...data);
         } else if (data && typeof data === "object") {
           if (Array.isArray(data.events)) events.push(...data.events);
           if (Array.isArray(data.probes)) probes.push(...data.probes);
           if (Array.isArray(data.event_logs)) events.push(...data.event_logs);
           if (Array.isArray(data.probe_records)) probes.push(...data.probe_records);
+          if (Array.isArray(data.logs)) logs.push(...data.logs);
+          if (Array.isArray(data.log_records)) logs.push(...data.log_records);
+          if (Array.isArray(data.forward_logs)) logs.push(...data.forward_logs.map((x) => ({ ...x, direction: x.direction || "forward" })));
+          if (Array.isArray(data.receive_logs)) logs.push(...data.receive_logs.map((x) => ({ ...x, direction: x.direction || "receive" })));
         }
       } catch (err) { toast(`文件 ${f.name} JSON 解析失败`, "error"); }
     }
     const fd = new FormData();
     if (events.length) fd.append("events", new Blob([JSON.stringify(events)], { type: "application/json" }), "events.json");
     if (probes.length) fd.append("probes", new Blob([JSON.stringify(probes)], { type: "application/json" }), "probes.json");
-    if (!events.length && !probes.length) { toast("未从拖入文件识别到事件或探测记录", "error"); return; }
+    if (logs.length) fd.append("logs", new Blob([JSON.stringify(logs)], { type: "application/json" }), "logs.json");
+    if (!events.length && !probes.length && !logs.length) { toast("未从拖入文件识别到事件、探测或配对日志", "error"); return; }
     try {
       const resp = await api("/api/workspace/upload", { method: "POST", body: fd });
       state.history = [];

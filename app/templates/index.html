@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>跨主机时钟复盘 · 网关重试 / 下游断连时序核对</title>
+  <title>跨主机时钟复盘 · 事件先后核对与同接口日志配对</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}" />
 </head>
 <body>
@@ -147,11 +147,102 @@
     <div id="conflictPanel"></div>
   </section>
 
-  <!-- 4. 补交校验 -->
+  <!-- 5. 同接口日志配对（请求标识缺失） -->
+  <section class="card" id="pairingCard">
+    <div class="card-head">
+      <h2>⑤ 同接口日志配对复盘 <span class="count-badge" id="pairLogCount">0</span></h2>
+      <p class="card-hint">请求标识没传到下游时，值班员也要串起同一次请求的两侧日志：从<strong>网关转发日志</strong>与<strong>下游接收日志</strong>中分别挑出同一接口的记录（每边最多 12 条），填写单程耗时毫秒范围（含端点）；用<strong>当前生效探测</strong>限定两台主机的共享时钟偏差，求最多能配几对。仅在所有最大配法中都出现的日志对标为<strong>已确认</strong>，其余标为<strong>待查</strong>。</p>
+    </div>
+
+    <div class="pair-sample-bar">
+      <button class="btn btn-primary btn-sm" id="pairSampleBtn">📦 载入配对样例（歧义 + 证据变化）</button>
+      <button class="btn btn-ghost btn-sm" data-pair-sample="pairing_conflict">⚠️ 矛盾证据样例（应清空并说明）</button>
+      <button class="btn btn-ghost btn-sm" data-pair-sample="pairing_noprobe">🧭 缺证样例（应清空并说明）</button>
+      <span class="pair-sample-hint">载入后自动勾选默认日志、填好耗时范围并计算；证据变化（下方⑥补交生效 / 撤下生效批次）时本页自动重算。</span>
+    </div>
+
+    <div class="pair-filter-bar">
+      <label for="pairInterfaceFilter">接口过滤：</label>
+      <select id="pairInterfaceFilter" aria-label="按接口过滤两侧日志">
+        <option value="">全部接口（请人工确保两侧选的是同一接口）</option>
+      </select>
+      <span class="pair-filter-hint">选择某个接口后，两侧列表只显示该接口的转发/接收日志；已勾选但被过滤隐藏的日志仍参与本次配对。</span>
+    </div>
+
+    <div class="pair-workgrid">
+      <div class="pair-side">
+        <div class="pair-side-head">
+          <h3>网关 · 转发日志 <span class="pair-side-host" id="pairFwdHost"></span></h3>
+          <span class="pair-count" id="pairFwdCount">已选 0/12</span>
+        </div>
+        <div class="pair-side-tools">
+          <button type="button" class="btn btn-ghost btn-tiny" id="pairFwdAll">全选前 12 条</button>
+          <button type="button" class="btn btn-ghost btn-tiny" id="pairFwdClear">清空选择</button>
+        </div>
+        <div class="pair-log-list" id="pairFwdList" aria-label="网关转发日志选择列表"></div>
+      </div>
+
+      <div class="pair-center">
+        <label class="pair-range-label" for="pairLatLow">单程耗时范围（毫秒，含端点）</label>
+        <div class="pair-range-inputs">
+          <input type="number" id="pairLatLow" value="0" step="1" inputmode="numeric" aria-label="单程耗时下界" />
+          <span class="pair-range-dash">至</span>
+          <input type="number" id="pairLatHigh" value="250" step="1" inputmode="numeric" aria-label="单程耗时上界" />
+          <span class="pair-range-unit">ms</span>
+        </div>
+        <button class="btn btn-primary btn-large pair-solve-btn" id="pairSolveBtn">计算最大配对</button>
+        <div class="pair-evidence" id="pairEvidenceBar">
+          <div class="pair-evidence-empty">载入配对样例或勾选日志后，这里显示生效探测给出的共享偏差区间。</div>
+        </div>
+        <div class="pair-cap-hint">每边最多勾选 <strong>12</strong> 条；每条日志最多参与一对。</div>
+      </div>
+
+      <div class="pair-side">
+        <div class="pair-side-head">
+          <h3>下游 · 接收日志 <span class="pair-side-host" id="pairRecvHost"></span></h3>
+          <span class="pair-count" id="pairRecvCount">已选 0/12</span>
+        </div>
+        <div class="pair-side-tools">
+          <button type="button" class="btn btn-ghost btn-tiny" id="pairRecvAll">全选前 12 条</button>
+          <button type="button" class="btn btn-ghost btn-tiny" id="pairRecvClear">清空选择</button>
+        </div>
+        <div class="pair-log-list" id="pairRecvList" aria-label="下游接收日志选择列表"></div>
+      </div>
+    </div>
+
+    <details class="schema-help">
+      <summary>配对口径、确认规则与证据变化处理</summary>
+      <div class="schema-body">
+        <p><strong>偏差换算</strong>：设网关主机 G 与下游主机 D 的固定偏差差为
+          <code>δ = o_D − o_G</code>（本地 = 真实 + o）。生效探测经差分约束最短路给出
+          <code>δ ∈ [s_lo, s_hi]</code>（与④事件核对完全同一套证据；待校验补交不计入，
+          校验通过或批次重新生效才计入，撤下即移除）。</p>
+        <p>对候选对（网关转发时刻 <code>t_g</code>、下游接收时刻 <code>t_d</code>，均为各自本地钟），
+          本地时差 <code>Δ = t_d − t_g</code>，换算单程耗时区间
+          <code>ℓ ∈ [Δ − s_hi, Δ − s_lo]</code>。该对成为候选边当且仅当此区间与填写范围
+          <code>[L, U]</code> <strong>相交（端点含）</strong>，即存在一个被探测允许的共享偏差使该对耗时落在范围内；
+          整次配对始终使用同一个偏差区间，不对每对单独取钟差。</p>
+        <p><strong>配法与确认</strong>：候选边构成二分图，每条日志只用一次 → 最大基数匹配给出
+          “最多能配几对” <code>M</code>。用删边测试找出在<strong>所有</strong>大小为 M 的最大配法中都出现的边
+          （删除该边后最大匹配数降为 M−1）→ 这些日志对标 <span class="status-pill status-ok">✓ 已确认</span>；
+          其余被选日志标 <span class="status-pill status-wait">待查</span>，并展示候选边与一个确定性最大配法供人工复核。</p>
+        <p><strong>证据变化</strong>：补交探测校验生效、或已生效批次被撤下/重新生效后，
+          本页按新的有效探测自动重算当前选择；若生效探测互相矛盾（负环）或两主机间探测不连通，
+          则<strong>清空配对</strong>并在结果区说明原因与冲突探测，选择与耗时范围保留以便调整。</p>
+      </div>
+    </details>
+
+    <div id="pairResult" class="pair-result">
+      <div class="placeholder">尚未计算。点击上方「📦 载入配对样例」体验完整流程，或勾选两侧日志、填写耗时范围后点击「计算最大配对」。</div>
+    </div>
+    <div id="pairConflictPanel"></div>
+  </section>
+
+  <!-- 6. 补交校验 -->
   <section class="card" id="supplementCard">
     <div class="card-head">
-      <h2>⑤ 补交探测与校验</h2>
-      <p class="card-hint">补交记录先进入“待校验”：期间仍可用原记录核查；校验通过才并入有效记录。若与现有记录矛盾，会列出相互冲突的探测并保留原结论。</p>
+      <h2>⑥ 补交探测与校验（也驱动⑤配对重算）</h2>
+      <p class="card-hint">补交记录先进入“待校验”：期间仍可用原记录核查；校验通过才并入有效记录并触发⑤配对重算。若与现有记录矛盾，会列出相互冲突的探测并保留原结论。已生效批次可「撤下」（退出有效证据，⑤立即按旧证据重算）或「重新生效」。</p>
     </div>
     <div class="supplement-actions">
       <label class="file-field inline">
@@ -167,11 +258,11 @@
     <div id="batchList" class="batch-list"></div>
   </section>
 
-  <!-- 5. 核对历史 -->
+  <!-- 7. 核对历史 -->
   <section class="card">
     <div class="card-head">
-      <h2>⑥ 本次复盘的核对记录</h2>
-      <p class="card-hint">同一页面可反复选择不同事件对；最近 20 次核对留存在本页，点击可重新核对。</p>
+      <h2>⑦ 本次复盘的核对记录</h2>
+      <p class="card-hint">同一页面可反复选择不同事件对；最近 20 次核对留存在本页，点击可重新核对。日志配对结果见上方⑤。</p>
     </div>
     <div class="table-wrap">
       <table class="data-table history-table" id="historyTable">
